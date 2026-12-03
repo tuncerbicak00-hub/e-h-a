@@ -16,6 +16,12 @@ from fetcher import NewsItem
 
 logger = logging.getLogger(__name__)
 
+FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+    "gemini-3.8-pro",
+)
+
 
 class MarketSentiment(str, Enum):
     """Piyasa yönü sınıflandırması."""
@@ -108,6 +114,8 @@ class NewsAgent:
         if not api_key:
             raise ValueError("GEMINI_API_KEY tanımlı değil.")
         self.model = model
+        candidates = [model, *FALLBACK_MODELS]
+        self.models: list[str] = list(dict.fromkeys(m for m in candidates if m))
         self.client = genai.Client(api_key=api_key)
 
     async def analyze(
@@ -155,25 +163,29 @@ class NewsAgent:
         self,
         prompt: str,
         config: types.GenerateContentConfig,
-        max_attempts: int = 3,
+        max_attempts: int = 2,
     ) -> Optional[types.GenerateContentResponse]:
-        """Geçici ağ veya kota hatalarında üstel bekleme ile yeniden dener."""
-        for attempt in range(1, max_attempts + 1):
-            try:
-                return await self.client.aio.models.generate_content(
-                    model=self.model,
-                    contents=prompt,
-                    config=config,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Gemini API hatası (deneme %d/%d): %s",
-                    attempt,
-                    max_attempts,
-                    exc,
-                )
-                if attempt < max_attempts:
-                    await asyncio.sleep(2**attempt)
+        """Geçici yoğunluk (503) veya kota (429) hatalarında yedek modellere geçerek yeniden dener."""
+        for model_idx, current_model in enumerate(self.models):
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    if model_idx > 0 and attempt == 1:
+                        logger.info("Yedek modele geçiliyor: %s", current_model)
+                    return await self.client.aio.models.generate_content(
+                        model=current_model,
+                        contents=prompt,
+                        config=config,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Gemini API hatası [%s] (deneme %d/%d): %s",
+                        current_model,
+                        attempt,
+                        max_attempts,
+                        exc,
+                    )
+                    if attempt < max_attempts:
+                        await asyncio.sleep(2 * attempt)
         return None
 
     @staticmethod
@@ -214,3 +226,4 @@ class NewsAgent:
                 f"URL: {item.link}"
             )
         return "\n\n".join(lines)
+        
